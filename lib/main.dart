@@ -16,16 +16,21 @@ import 'notification_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
 
-  // Initialize notifications
-  await NotificationService.init();
+  try {
+    await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
 
-  // Firestore Offline Persistence & Unlimited Local Cache
-  FirebaseFirestore.instance.settings = const Settings(
-    persistenceEnabled: true,
-    cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
-  );
+    // Initialize notifications
+    await NotificationService.init();
+
+    // Firestore Offline Persistence & Unlimited Local Cache
+    FirebaseFirestore.instance.settings = const Settings(
+      persistenceEnabled: true,
+      cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
+    );
+  } catch (e) {
+    debugPrint('Web / platform init skipped: $e');
+  }
 
   runApp(const MyApp());
 }
@@ -71,6 +76,9 @@ class AuthGate extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (Firebase.apps.isEmpty) {
+      return const AuthPage();
+    }
     return StreamBuilder<User?>(
       stream: FirebaseAuth.instance.authStateChanges(),
       builder: (context, snapshot) {
@@ -121,6 +129,11 @@ class _AuthPageState extends State<AuthPage> {
     }
     if (password.length < 6) {
       showMessage('Password must be at least 6 characters.');
+      return;
+    }
+
+    if (Firebase.apps.isEmpty) {
+      showMessage('Firebase is not configured for Web preview.');
       return;
     }
 
