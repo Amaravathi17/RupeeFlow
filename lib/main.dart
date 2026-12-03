@@ -1,0 +1,1932 @@
+import 'package:flutter/material.dart';
+import 'package:fl_chart/fl_chart.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:image_picker/image_picker.dart';
+
+import 'firebase_options.dart';
+import 'bill_reminder_screen.dart';
+import 'split_expense_screen.dart';
+import 'reports_screen.dart';
+import 'settings_screen.dart';
+import 'receipt_scanner_service.dart';
+import 'app_lock_wrapper.dart';
+import 'notification_service.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+
+  // Initialize notifications
+  await NotificationService.init();
+
+  // Firestore Offline Persistence & Unlimited Local Cache
+  FirebaseFirestore.instance.settings = const Settings(
+    persistenceEnabled: true,
+    cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
+  );
+
+  runApp(const MyApp());
+}
+
+class MyApp extends StatefulWidget {
+  const MyApp({super.key});
+
+  @override
+  State<MyApp> createState() => _MyAppState();
+}
+
+class _MyAppState extends State<MyApp> {
+  ThemeMode _themeMode = ThemeMode.light;
+
+  void updateTheme(ThemeMode mode) {
+    setState(() => _themeMode = mode);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      themeMode: _themeMode,
+      theme: ThemeData(
+        colorSchemeSeed: Colors.teal,
+        useMaterial3: true,
+        brightness: Brightness.light,
+      ),
+      darkTheme: ThemeData(
+        colorSchemeSeed: Colors.teal,
+        useMaterial3: true,
+        brightness: Brightness.dark,
+      ),
+      home: AuthGate(onThemeChanged: updateTheme),
+    );
+  }
+}
+
+class AuthGate extends StatelessWidget {
+  final ValueChanged<ThemeMode> onThemeChanged;
+
+  const AuthGate({super.key, required this.onThemeChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<User?>(
+      stream: FirebaseAuth.instance.authStateChanges(),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Scaffold(
+            body: Center(child: CircularProgressIndicator()),
+          );
+        }
+        if (snapshot.hasData) {
+          // Protect logged-in dashboard behind the biometric/PIN lock screen
+          return AppLockWrapper(
+            child: HomePage(onThemeChanged: onThemeChanged),
+          );
+        }
+        return const AuthPage();
+      },
+    );
+  }
+}
+
+class AuthPage extends StatefulWidget {
+  const AuthPage({super.key});
+
+  @override
+  State<AuthPage> createState() => _AuthPageState();
+}
+
+class _AuthPageState extends State<AuthPage> {
+  final emailController = TextEditingController();
+  final passwordController = TextEditingController();
+  final confirmPasswordController = TextEditingController();
+  bool isLogin = true;
+  bool isLoading = false;
+  bool obscurePassword = true;
+
+  Future<void> submit() async {
+    final email = emailController.text.trim();
+    final password = passwordController.text;
+    final confirmPassword = confirmPasswordController.text;
+
+    if (email.isEmpty || password.isEmpty) {
+      showMessage('Please enter email and password.');
+      return;
+    }
+    if (!isLogin && password != confirmPassword) {
+      showMessage('Passwords do not match.');
+      return;
+    }
+    if (password.length < 6) {
+      showMessage('Password must be at least 6 characters.');
+      return;
+    }
+
+    setState(() => isLoading = true);
+    try {
+      if (isLogin) {
+        await FirebaseAuth.instance.signInWithEmailAndPassword(
+          email: email,
+          password: password,
+        );
+      } else {
+        await FirebaseAuth.instance.createUserWithEmailAndPassword(
+          email: email,
+          password: password,
+        );
+      }
+    } on FirebaseAuthException catch (error) {
+      String message;
+      switch (error.code) {
+        case 'email-already-in-use':
+          message = 'This email is already registered. Please log in.';
+          break;
+        case 'invalid-email':
+          message = 'Please enter a valid email address.';
+          break;
+        case 'weak-password':
+          message = 'Choose a stronger password.';
+          break;
+        case 'user-not-found':
+        case 'wrong-password':
+        case 'invalid-credential':
+          message = 'Incorrect email or password.';
+          break;
+        case 'network-request-failed':
+          message = 'Network error. Check your internet connection.';
+          break;
+        default:
+          message = error.message ?? 'Authentication failed.';
+      }
+      showMessage(message);
+    } catch (error) {
+      showMessage('Something went wrong: $error');
+    } finally {
+      if (mounted) setState(() => isLoading = false);
+    }
+  }
+
+  void showMessage(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  @override
+  void dispose() {
+    emailController.dispose();
+    passwordController.dispose();
+    confirmPasswordController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.account_balance_wallet,
+                      size: 64,
+                      color: Colors.teal,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      isLogin ? 'Welcome Back' : 'Create Account',
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      isLogin
+                          ? 'Login to your Expense Tracker'
+                          : 'Sign up to start tracking your money',
+                    ),
+                    const SizedBox(height: 24),
+                    TextField(
+                      controller: emailController,
+                      keyboardType: TextInputType.emailAddress,
+                      decoration: const InputDecoration(
+                        labelText: 'Email',
+                        prefixIcon: Icon(Icons.email_outlined),
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: passwordController,
+                      obscureText: obscurePassword,
+                      decoration: InputDecoration(
+                        labelText: 'Password',
+                        prefixIcon: const Icon(Icons.lock_outline),
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          onPressed: () => setState(
+                            () => obscurePassword = !obscurePassword,
+                          ),
+                          icon: Icon(
+                            obscurePassword
+                                ? Icons.visibility
+                                : Icons.visibility_off,
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (!isLogin) ...[
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: confirmPasswordController,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Confirm Password',
+                          prefixIcon: Icon(Icons.lock_reset),
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 20),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        onPressed: isLoading ? null : submit,
+                        child: isLoading
+                            ? const SizedBox(
+                                height: 20,
+                                width: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : Text(isLogin ? 'Login' : 'Sign Up'),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: isLoading
+                          ? null
+                          : () => setState(() {
+                              isLogin = !isLogin;
+                              confirmPasswordController.clear();
+                            }),
+                      child: Text(
+                        isLogin
+                            ? "Don't have an account? Sign up"
+                            : 'Already have an account? Login',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class Expense {
+  String id;
+  String title;
+  String category;
+  double amount;
+  DateTime date;
+
+  Expense({
+    required this.id,
+    required this.title,
+    required this.category,
+    required this.amount,
+    required this.date,
+  });
+}
+
+class Income {
+  String id;
+  String title;
+  double amount;
+  DateTime date;
+
+  Income({
+    required this.id,
+    required this.title,
+    required this.amount,
+    required this.date,
+  });
+}
+
+class SavingsGoal {
+  String id;
+  String title;
+  double targetAmount;
+  double savedAmount;
+
+  SavingsGoal({
+    required this.id,
+    required this.title,
+    required this.targetAmount,
+    required this.savedAmount,
+  });
+}
+
+class HomePage extends StatefulWidget {
+  final ValueChanged<ThemeMode> onThemeChanged;
+
+  const HomePage({super.key, required this.onThemeChanged});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  final List<Expense> expenses = [];
+  final List<Income> incomes = [];
+  final List<SavingsGoal> savingsGoals = [];
+
+  final titleController = TextEditingController();
+  final amountController = TextEditingController();
+
+  bool isLoading = true;
+  DateTime _selectedDate = DateTime.now();
+
+  void _goToPreviousMonth() {
+    setState(() {
+      _selectedDate = DateTime(_selectedDate.year, _selectedDate.month - 1);
+    });
+  }
+
+  void _goToNextMonth() {
+    setState(() {
+      _selectedDate = DateTime(_selectedDate.year, _selectedDate.month + 1);
+    });
+  }
+
+  String _getMonthYearString(DateTime date) {
+    const months = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'
+    ];
+    return '${months[date.month - 1]} ${date.year}';
+  }
+
+  User get currentUser => FirebaseAuth.instance.currentUser!;
+
+  CollectionReference get expenseCollection => FirebaseFirestore.instance
+      .collection('users')
+      .doc(currentUser.uid)
+      .collection('expenses');
+
+  CollectionReference get incomeCollection => FirebaseFirestore.instance
+      .collection('users')
+      .doc(currentUser.uid)
+      .collection('incomes');
+
+  CollectionReference get savingsGoalCollection => FirebaseFirestore.instance
+      .collection('users')
+      .doc(currentUser.uid)
+      .collection('savings_goals');
+
+  String category = 'Food';
+
+  final Map<String, Color> colors = {
+    'Food': Colors.orange,
+    'Travel': Colors.blue,
+    'Shopping': Colors.purple,
+    'Bills': Colors.red,
+    'Other': Colors.teal,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    loadTransactions();
+  }
+
+  Future<void> loadTransactions() async {
+    try {
+      final expenseSnapshot = await expenseCollection.get();
+      final incomeSnapshot = await incomeCollection.get();
+      final savingsSnapshot = await savingsGoalCollection.get();
+
+      final loadedExpenses = expenseSnapshot.docs.map((doc) {
+        final data = doc.data() as Map<String, dynamic>;
+        final ts = data['createdAt'] as Timestamp?;
+        return Expense(
+          id: doc.id,
+          title: data['title'] as String? ?? '',
+          category: data['category'] as String? ?? 'Other',
+          amount: (data['amount'] as num?)?.toDouble() ?? 0,
+          date: ts != null ? ts.toDate() : DateTime.now(),
+        );
+      }).toList();
+
+      final loadedIncomes = incomeSnapshot.docs.map((doc) {
+        final data = doc.data() as Map<String, dynamic>;
+        final ts = data['createdAt'] as Timestamp?;
+        return Income(
+          id: doc.id,
+          title: data['title'] as String? ?? '',
+          amount: (data['amount'] as num?)?.toDouble() ?? 0,
+          date: ts != null ? ts.toDate() : DateTime.now(),
+        );
+      }).toList();
+
+      final loadedSavingsGoals = savingsSnapshot.docs.map((doc) {
+        final data = doc.data() as Map<String, dynamic>;
+        return SavingsGoal(
+          id: doc.id,
+          title: data['title'] as String? ?? '',
+          targetAmount: (data['targetAmount'] as num?)?.toDouble() ?? 0,
+          savedAmount: (data['savedAmount'] as num?)?.toDouble() ?? 0,
+        );
+      }).toList();
+
+      if (!mounted) return;
+
+      setState(() {
+        expenses
+          ..clear()
+          ..addAll(loadedExpenses);
+
+        incomes
+          ..clear()
+          ..addAll(loadedIncomes);
+
+        savingsGoals
+          ..clear()
+          ..addAll(loadedSavingsGoals);
+
+        isLoading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => isLoading = false);
+      showMessage('Could not load your records: $error');
+    }
+  }
+
+  void showMessage(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> signOut() async {
+    await FirebaseAuth.instance.signOut();
+  }
+
+  // Monthly filtered lists
+  List<Expense> get monthlyExpenses {
+    return expenses.where((e) {
+      return e.date.year == _selectedDate.year && e.date.month == _selectedDate.month;
+    }).toList();
+  }
+
+  List<Income> get monthlyIncomes {
+    return incomes.where((i) {
+      return i.date.year == _selectedDate.year && i.date.month == _selectedDate.month;
+    }).toList();
+  }
+
+  double get total {
+    return monthlyExpenses.fold(0.0, (prev, expense) => prev + expense.amount);
+  }
+
+  double get totalIncome {
+    return monthlyIncomes.fold(0.0, (prev, income) => prev + income.amount);
+  }
+
+  double get totalSavings {
+    return savingsGoals.fold(
+      0.0,
+      (prev, goal) => prev + goal.savedAmount,
+    );
+  }
+
+  double get balance => totalIncome - total - totalSavings;
+
+  double get totalSavingsNeeded {
+    return savingsGoals.fold(
+      0.0,
+      (prev, goal) =>
+          prev + (goal.targetAmount - goal.savedAmount).clamp(0.0, double.infinity),
+    );
+  }
+
+  Future<void> refreshDashboard() async {
+    if (!mounted) return;
+    setState(() => isLoading = true);
+    await loadTransactions();
+    if (!mounted) return;
+    showMessage('Dashboard refreshed');
+  }
+
+  Future<void> addIncome() async {
+    titleController.clear();
+    amountController.clear();
+
+    final result = await showDialog<Income>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          scrollable: true,
+          title: const Text('Add Income'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: titleController,
+                decoration: const InputDecoration(labelText: 'Income Source'),
+              ),
+              TextField(
+                controller: amountController,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'Amount (₹)'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final name = titleController.text.trim();
+                final amount = double.tryParse(amountController.text.trim());
+                if (name.isEmpty || amount == null || !amount.isFinite || amount <= 0) {
+                  showMessage('Enter valid details');
+                  return;
+                }
+                Navigator.pop(
+                  dialogContext,
+                  Income(id: '', title: name, amount: amount, date: DateTime.now()),
+                );
+              },
+              child: const Text('Add'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (!mounted) return;
+    if (result != null) {
+      try {
+        final now = DateTime.now();
+        final doc = await incomeCollection.add({
+          'title': result.title,
+          'amount': result.amount,
+          'createdAt': Timestamp.fromDate(now),
+        });
+        if (!mounted) return;
+        setState(
+          () => incomes.add(
+            Income(id: doc.id, title: result.title, amount: result.amount, date: now),
+          ),
+        );
+      } catch (error) {
+        showMessage('Could not save income: $error');
+      }
+    }
+    titleController.clear();
+    amountController.clear();
+  }
+
+  Future<void> editIncome(Income income) async {
+    titleController.text = income.title;
+    amountController.text = income.amount.toString();
+
+    final updatedIncome = await showDialog<Income>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          scrollable: true,
+          title: const Text('Edit Income'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: titleController,
+                decoration: const InputDecoration(labelText: 'Income Source'),
+              ),
+              TextField(
+                controller: amountController,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'Amount (₹)'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final name = titleController.text.trim();
+                final amount = double.tryParse(amountController.text.trim());
+                if (name.isEmpty || amount == null || !amount.isFinite || amount <= 0) {
+                  showMessage('Enter valid details');
+                  return;
+                }
+                Navigator.pop(
+                  dialogContext,
+                  Income(id: income.id, title: name, amount: amount, date: income.date),
+                );
+              },
+              child: const Text('Update'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (!mounted) return;
+    if (updatedIncome != null) {
+      try {
+        await incomeCollection.doc(income.id).update({
+          'title': updatedIncome.title,
+          'amount': updatedIncome.amount,
+        });
+        if (!mounted) return;
+        setState(() {
+          income.title = updatedIncome.title;
+          income.amount = updatedIncome.amount;
+        });
+      } catch (error) {
+        showMessage('Could not update income: $error');
+      }
+    }
+    titleController.clear();
+    amountController.clear();
+  }
+
+  Future<void> deleteIncome(Income income) async {
+    final shouldDelete = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete Income?'),
+        content: Text('Are you sure you want to delete "${income.title}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldDelete == true) {
+      try {
+        await incomeCollection.doc(income.id).delete();
+        if (!mounted) return;
+        setState(() => incomes.remove(income));
+      } catch (error) {
+        showMessage('Could not delete income: $error');
+      }
+    }
+  }
+
+  Future<void> addExpense() async {
+    titleController.clear();
+    amountController.clear();
+    String selectedCategory = 'Food';
+
+    final result = await showDialog<Expense>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            return AlertDialog(
+              scrollable: true,
+              title: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Add Expense'),
+                  IconButton(
+                    tooltip: 'Scan Receipt Camera',
+                    icon: const Icon(Icons.document_scanner_rounded, color: Colors.teal),
+                    onPressed: () async {
+                      final scanned = await ReceiptScannerService.scanReceipt(ImageSource.camera);
+                      if (scanned != null) {
+                        setDialogState(() {
+                          if (scanned.merchant != null && scanned.merchant!.isNotEmpty) {
+                            titleController.text = scanned.merchant!;
+                          }
+                          if (scanned.totalAmount != null) {
+                            amountController.text = scanned.totalAmount!.toStringAsFixed(2);
+                          }
+                        });
+                      }
+                    },
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final scanned = await ReceiptScannerService.scanReceipt(ImageSource.gallery);
+                        if (scanned != null) {
+                          setDialogState(() {
+                            if (scanned.merchant != null && scanned.merchant!.isNotEmpty) {
+                              titleController.text = scanned.merchant!;
+                            }
+                            if (scanned.totalAmount != null) {
+                              amountController.text = scanned.totalAmount!.toStringAsFixed(2);
+                            }
+                          });
+                        }
+                      },
+                      icon: const Icon(Icons.photo_library_outlined, size: 18),
+                      label: const Text('Autofill from Receipt Image'),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: titleController,
+                      decoration: const InputDecoration(labelText: 'Expense Name / Merchant'),
+                    ),
+                    TextField(
+                      controller: amountController,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      decoration: const InputDecoration(labelText: 'Amount (₹)'),
+                    ),
+                    const SizedBox(height: 15),
+                    DropdownButtonFormField<String>(
+                      initialValue: selectedCategory,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Category',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: colors.keys.map((item) {
+                        return DropdownMenuItem(value: item, child: Text(item));
+                      }).toList(),
+                      onChanged: (value) {
+                        if (value != null) {
+                          setDialogState(() => selectedCategory = value);
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () {
+                    final name = titleController.text.trim();
+                    final amount = double.tryParse(amountController.text.trim());
+                    if (name.isEmpty || amount == null || !amount.isFinite || amount <= 0) {
+                      showMessage('Enter valid details');
+                      return;
+                    }
+                    Navigator.pop(
+                      dialogContext,
+                      Expense(
+                        id: '',
+                        title: name,
+                        category: selectedCategory,
+                        amount: amount,
+                        date: DateTime.now(),
+                      ),
+                    );
+                  },
+                  child: const Text('Add'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (!mounted) return;
+    if (result != null) {
+      try {
+        final now = DateTime.now();
+        final doc = await expenseCollection.add({
+          'title': result.title,
+          'category': result.category,
+          'amount': result.amount,
+          'createdAt': Timestamp.fromDate(now),
+        });
+        if (!mounted) return;
+        setState(
+          () => expenses.add(
+            Expense(
+              id: doc.id,
+              title: result.title,
+              category: result.category,
+              amount: result.amount,
+              date: now,
+            ),
+          ),
+        );
+      } catch (error) {
+        showMessage('Could not save expense: $error');
+      }
+    }
+    titleController.clear();
+    amountController.clear();
+  }
+
+  Future<void> editExpense(Expense expense) async {
+    titleController.text = expense.title;
+    amountController.text = expense.amount.toString();
+    String selectedCategory = expense.category;
+
+    final updatedExpense = await showDialog<Expense>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            return AlertDialog(
+              scrollable: true,
+              title: const Text('Edit Expense'),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: titleController,
+                      decoration: const InputDecoration(labelText: 'Expense Name'),
+                    ),
+                    TextField(
+                      controller: amountController,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      decoration: const InputDecoration(labelText: 'Amount (₹)'),
+                    ),
+                    const SizedBox(height: 15),
+                    DropdownButtonFormField<String>(
+                      initialValue: selectedCategory,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Category',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: colors.keys.map((item) {
+                        return DropdownMenuItem(value: item, child: Text(item));
+                      }).toList(),
+                      onChanged: (value) {
+                        if (value != null) {
+                          setDialogState(() => selectedCategory = value);
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () {
+                    final name = titleController.text.trim();
+                    final amount = double.tryParse(amountController.text.trim());
+                    if (name.isEmpty || amount == null || !amount.isFinite || amount <= 0) {
+                      showMessage('Enter valid details');
+                      return;
+                    }
+                    Navigator.pop(
+                      dialogContext,
+                      Expense(
+                        id: expense.id,
+                        title: name,
+                        category: selectedCategory,
+                        amount: amount,
+                        date: expense.date,
+                      ),
+                    );
+                  },
+                  child: const Text('Update'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (!mounted) return;
+    if (updatedExpense != null) {
+      try {
+        await expenseCollection.doc(expense.id).update({
+          'title': updatedExpense.title,
+          'category': updatedExpense.category,
+          'amount': updatedExpense.amount,
+        });
+        if (!mounted) return;
+        setState(() {
+          expense.title = updatedExpense.title;
+          expense.category = updatedExpense.category;
+          expense.amount = updatedExpense.amount;
+        });
+      } catch (error) {
+        showMessage('Could not update expense: $error');
+      }
+    }
+    titleController.clear();
+    amountController.clear();
+  }
+
+  Future<void> deleteExpense(Expense expense) async {
+    final shouldDelete = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete Expense?'),
+        content: Text('Are you sure you want to delete "${expense.title}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldDelete == true) {
+      try {
+        await expenseCollection.doc(expense.id).delete();
+        if (!mounted) return;
+        setState(() => expenses.remove(expense));
+      } catch (error) {
+        showMessage('Could not delete expense: $error');
+      }
+    }
+  }
+
+  Future<void> addSavingsGoal() async {
+    titleController.clear();
+    amountController.clear();
+
+    final result = await showDialog<SavingsGoal>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Add Savings Goal'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: titleController,
+                decoration: const InputDecoration(labelText: 'Goal Name'),
+              ),
+              TextField(
+                controller: amountController,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'Target Amount (₹)'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final name = titleController.text.trim();
+                final amount = double.tryParse(amountController.text.trim());
+
+                if (name.isEmpty) {
+                  showMessage('Please enter a goal name');
+                  return;
+                }
+                if (amount == null || !amount.isFinite || amount <= 0) {
+                  showMessage('Target amount must be greater than zero');
+                  return;
+                }
+
+                Navigator.pop(
+                  dialogContext,
+                  SavingsGoal(
+                    id: '',
+                    title: name,
+                    targetAmount: amount,
+                    savedAmount: 0,
+                  ),
+                );
+              },
+              child: const Text('Add'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (!mounted) return;
+
+    if (result != null) {
+      try {
+        final doc = await savingsGoalCollection.add({
+          'title': result.title,
+          'targetAmount': result.targetAmount,
+          'savedAmount': result.savedAmount,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+
+        if (!mounted) return;
+
+        setState(() {
+          savingsGoals.add(
+            SavingsGoal(
+              id: doc.id,
+              title: result.title,
+              targetAmount: result.targetAmount,
+              savedAmount: result.savedAmount,
+            ),
+          );
+        });
+
+        showMessage('Savings goal added successfully!');
+      } catch (error) {
+        if (!mounted) return;
+        showMessage('Could not save savings goal: $error');
+      }
+    }
+
+    titleController.clear();
+    amountController.clear();
+  }
+
+  Future<void> addMoneyToGoal(SavingsGoal goal) async {
+    amountController.clear();
+
+    final amount = await showDialog<double>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text('Add Money - ${goal.title}'),
+          content: TextField(
+            controller: amountController,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(labelText: 'Enter Amount (₹)'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final value = double.tryParse(amountController.text.trim());
+
+                if (value == null || !value.isFinite || value <= 0) {
+                  showMessage('Enter an amount greater than zero');
+                  return;
+                }
+
+                final remainingForGoal =
+                    (goal.targetAmount - goal.savedAmount).clamp(0.0, double.infinity);
+
+                if (remainingForGoal <= 0) {
+                  showMessage('This savings goal is already completed');
+                  return;
+                }
+
+                if (value > remainingForGoal) {
+                  showMessage(
+                    'You can add up to ₹${remainingForGoal.toStringAsFixed(2)} for this goal',
+                  );
+                  return;
+                }
+
+                if (value > balance) {
+                  showMessage(
+                    'Insufficient remaining balance. Available: ₹${balance.toStringAsFixed(2)}',
+                  );
+                  return;
+                }
+
+                Navigator.pop(dialogContext, value);
+              },
+              child: const Text('Add'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (!mounted) return;
+
+    if (amount != null) {
+      try {
+        if (amount > balance) {
+          showMessage('Your available balance has changed. Please try again.');
+          return;
+        }
+
+        final remainingForGoal =
+            (goal.targetAmount - goal.savedAmount).clamp(0.0, double.infinity);
+
+        if (amount > remainingForGoal) {
+          showMessage('This amount is higher than the goal amount remaining.');
+          return;
+        }
+
+        final newSavedAmount = goal.savedAmount + amount;
+
+        await savingsGoalCollection.doc(goal.id).update({
+          'savedAmount': newSavedAmount,
+        });
+
+        if (!mounted) return;
+
+        setState(() {
+          goal.savedAmount = newSavedAmount;
+        });
+
+        showMessage('Money added successfully!');
+      } catch (error) {
+        if (!mounted) return;
+        showMessage('Could not add money: $error');
+      }
+    }
+
+    amountController.clear();
+  }
+
+  Future<void> editSavingsGoal(SavingsGoal goal) async {
+    titleController.text = goal.title;
+    amountController.text = goal.targetAmount.toString();
+
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Edit Savings Goal'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: titleController,
+              decoration: const InputDecoration(labelText: 'Goal Name'),
+            ),
+            TextField(
+              controller: amountController,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'Target Amount'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+
+    if (result != true) return;
+
+    final name = titleController.text.trim();
+    final target = double.tryParse(amountController.text.trim());
+
+    if (name.isEmpty) {
+      showMessage('Please enter a goal name');
+      return;
+    }
+
+    if (target == null || !target.isFinite || target <= 0) {
+      showMessage('Target amount must be greater than zero');
+      return;
+    }
+
+    if (target < goal.savedAmount) {
+      showMessage(
+        'Target amount cannot be less than the amount already saved (₹${goal.savedAmount.toStringAsFixed(2)})',
+      );
+      return;
+    }
+
+    try {
+      await savingsGoalCollection.doc(goal.id).update({
+        'title': name,
+        'targetAmount': target,
+      });
+
+      if (!mounted) return;
+      setState(() {
+        goal.title = name;
+        goal.targetAmount = target;
+      });
+
+      showMessage('Savings goal updated');
+    } catch (e) {
+      showMessage('Error: $e');
+    }
+  }
+
+  Future<void> deleteSavingsGoal(SavingsGoal goal) async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete Savings Goal'),
+        content: Text('Are you sure you want to delete "${goal.title}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm != true) return;
+
+    try {
+      await savingsGoalCollection.doc(goal.id).delete();
+
+      if (!mounted) return;
+      setState(() {
+        savingsGoals.removeWhere((item) => item.id == goal.id);
+      });
+
+      showMessage('Savings goal deleted');
+    } catch (e) {
+      showMessage('Error: $e');
+    }
+  }
+
+  @override
+  void dispose() {
+    titleController.dispose();
+    amountController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+
+    final currentMonthlyExpenses = monthlyExpenses;
+    final currentMonthlyIncomes = monthlyIncomes;
+
+    final Map<String, double> categoryTotals = {};
+    for (var expense in currentMonthlyExpenses) {
+      categoryTotals[expense.category] =
+          (categoryTotals[expense.category] ?? 0) + expense.amount;
+    }
+
+    if (isLoading) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: isDark ? const Color(0xFF121212) : const Color(0xFFF7F9FB),
+      appBar: AppBar(
+        elevation: 0,
+        backgroundColor: Colors.transparent,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Welcome back,',
+              style: TextStyle(
+                fontSize: 12,
+                color: isDark ? Colors.grey[400] : Colors.grey[600],
+              ),
+            ),
+            Text(
+              currentUser.email?.split('@').first ?? 'User',
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: isLoading ? null : refreshDashboard,
+          ),
+          IconButton(
+            tooltip: 'Logout',
+            icon: const Icon(Icons.logout_rounded),
+            onPressed: signOut,
+          ),
+        ],
+      ),
+      drawer: Drawer(
+        child: ListView(
+          padding: EdgeInsets.zero,
+          children: [
+            UserAccountsDrawerHeader(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [Color(0xFF00695C), Color(0xFF00897B)],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                ),
+              ),
+              accountName: const Text(
+                'Expense Tracker',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              accountEmail: Text(currentUser.email ?? ''),
+              currentAccountPicture: const CircleAvatar(
+                backgroundColor: Colors.white,
+                child: Icon(Icons.person, color: Color(0xFF00695C)),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.receipt_long_rounded),
+              title: const Text('Bills & Subscriptions'),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const BillReminderScreen()),
+                );
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.group_rounded),
+              title: const Text('Split Expenses'),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const SplitExpenseScreen()),
+                );
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.picture_as_pdf_rounded),
+              title: const Text('Monthly Statements'),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => ReportsScreen(
+                      totalIncome: totalIncome,
+                      totalExpense: total,
+                      expenses: currentMonthlyExpenses,
+                    ),
+                  ),
+                );
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.settings_rounded),
+              title: const Text('Settings'),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => SettingsScreen(
+                      onThemeChanged: widget.onThemeChanged,
+                    ),
+                  ),
+                );
+              },
+            ),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.logout_rounded, color: Colors.redAccent),
+              title: const Text('Logout', style: TextStyle(color: Colors.redAccent)),
+              onTap: signOut,
+            ),
+          ],
+        ),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+        children: [
+          // 0. Month Navigation Switcher
+          Container(
+            margin: const EdgeInsets.only(bottom: 14),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.05),
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.chevron_left_rounded),
+                  onPressed: _goToPreviousMonth,
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.teal.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.calendar_month_rounded, size: 16, color: Colors.teal),
+                      const SizedBox(width: 8),
+                      Text(
+                        _getMonthYearString(_selectedDate),
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Colors.teal),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.chevron_right_rounded),
+                  onPressed: _goToNextMonth,
+                ),
+              ],
+            ),
+          ),
+
+          // 1. Financial Wallet Card
+          Container(
+            padding: const EdgeInsets.all(22),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [Color(0xFF0F766E), Color(0xFF0D9488), Color(0xFF14B8A6)],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+              borderRadius: BorderRadius.circular(24),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF0D9488).withValues(alpha: 0.3),
+                  blurRadius: 18,
+                  offset: const Offset(0, 8),
+                ),
+              ],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Total Balance',
+                  style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w500),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '₹${balance.toStringAsFixed(2)}',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 32,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: -0.5,
+                  ),
+                ),
+                const SizedBox(height: 22),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      _buildBalanceSubItem(
+                        icon: Icons.arrow_downward_rounded,
+                        color: Colors.greenAccent,
+                        title: 'Income',
+                        amount: totalIncome,
+                      ),
+                      Container(width: 1, height: 30, color: Colors.white24),
+                      _buildBalanceSubItem(
+                        icon: Icons.arrow_upward_rounded,
+                        color: Colors.orangeAccent,
+                        title: 'Expenses',
+                        amount: total,
+                      ),
+                      Container(width: 1, height: 30, color: Colors.white24),
+                      _buildBalanceSubItem(
+                        icon: Icons.savings_outlined,
+                        color: Colors.lightBlueAccent,
+                        title: 'Saved',
+                        amount: totalSavings,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 20),
+
+          // 2. Quick Action Pills
+          Row(
+            children: [
+              Expanded(
+                child: _buildActionPill(
+                  label: 'Income',
+                  icon: Icons.add_circle_outline_rounded,
+                  color: Colors.green,
+                  onTap: addIncome,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _buildActionPill(
+                  label: 'Expense',
+                  icon: Icons.remove_circle_outline_rounded,
+                  color: Colors.redAccent,
+                  onTap: addExpense,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _buildActionPill(
+                  label: 'Goal',
+                  icon: Icons.savings_outlined,
+                  color: Colors.amber.shade700,
+                  onTap: addSavingsGoal,
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 28),
+
+          // 3. Analytics Chart
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'Spending Breakdown',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+              Text(
+                '₹${total.toStringAsFixed(0)} spent',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: isDark ? Colors.grey[400] : Colors.grey[600],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.04),
+              ),
+            ),
+            child: SizedBox(
+              height: 200,
+              child: categoryTotals.isEmpty
+                  ? Center(
+                      child: Text(
+                        'No expenses in ${_getMonthYearString(_selectedDate)}',
+                        style: TextStyle(color: isDark ? Colors.grey[400] : Colors.grey[600]),
+                      ),
+                    )
+                  : PieChart(
+                      PieChartData(
+                        sectionsSpace: 3,
+                        centerSpaceRadius: 40,
+                        sections: categoryTotals.entries.map((entry) {
+                          final pct = total > 0 ? (entry.value / total * 100) : 0;
+                          return PieChartSectionData(
+                            value: entry.value,
+                            color: colors[entry.key] ?? Colors.teal,
+                            title: '${pct.toStringAsFixed(0)}%',
+                            titleStyle: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                            radius: 50,
+                          );
+                        }).toList(),
+                      ),
+                    ),
+            ),
+          ),
+
+          const SizedBox(height: 28),
+
+          // 4. Savings Goals
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'Savings Goals',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+              GestureDetector(
+                onTap: addSavingsGoal,
+                child: const Text(
+                  '+ New Goal',
+                  style: TextStyle(color: Color(0xFF0F766E), fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          if (savingsGoals.isEmpty)
+            _buildEmptyPlaceholder('No savings goals set yet', isDark)
+          else
+            ...savingsGoals.map((goal) => _buildModernGoalCard(goal, isDark)),
+
+          const SizedBox(height: 28),
+
+          // 5. Recent Transactions
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'Recent Transactions',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+              Text(
+                '${currentMonthlyExpenses.length} Records',
+                style: TextStyle(color: isDark ? Colors.grey[400] : Colors.grey[600], fontSize: 13),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          if (currentMonthlyExpenses.isEmpty)
+            _buildEmptyPlaceholder('No transactions logged in ${_getMonthYearString(_selectedDate)}', isDark)
+          else
+            ...currentMonthlyExpenses.reversed.take(6).map((expense) => _buildModernExpenseTile(expense, isDark)),
+
+          const SizedBox(height: 30),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBalanceSubItem({
+    required IconData icon,
+    required Color color,
+    required String title,
+    required double amount,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(icon, size: 14, color: color),
+            const SizedBox(width: 4),
+            Text(title, style: const TextStyle(color: Colors.white70, fontSize: 11)),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '₹${amount.toStringAsFixed(0)}',
+          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildActionPill({
+    required String label,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(16),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.05),
+          ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 18, color: color),
+            const SizedBox(width: 6),
+            Text(label, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildModernGoalCard(SavingsGoal goal, bool isDark) {
+    final progress = (goal.savedAmount / goal.targetAmount).clamp(0.0, 1.0);
+    final isCompleted = goal.savedAmount >= goal.targetAmount;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.04),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                goal.title,
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+              ),
+              Row(
+                children: [
+                  IconButton(
+                    constraints: const BoxConstraints(),
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(Icons.edit_outlined, size: 18, color: Colors.blue),
+                    onPressed: () => editSavingsGoal(goal),
+                  ),
+                  const SizedBox(width: 10),
+                  IconButton(
+                    constraints: const BoxConstraints(),
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(Icons.delete_outline, size: 18, color: Colors.redAccent),
+                    onPressed: () => deleteSavingsGoal(goal),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                '₹${goal.savedAmount.toStringAsFixed(0)} / ₹${goal.targetAmount.toStringAsFixed(0)}',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: isDark ? Colors.grey[400] : Colors.grey[600],
+                ),
+              ),
+              Text(
+                '${(progress * 100).toStringAsFixed(0)}%',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.bold,
+                  color: isCompleted ? Colors.green : const Color(0xFF0F766E),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: LinearProgressIndicator(
+              value: progress,
+              minHeight: 8,
+              backgroundColor: isDark ? Colors.white10 : Colors.grey.shade200,
+              color: isCompleted ? Colors.green : const Color(0xFF0F766E),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: (isCompleted || balance <= 0) ? null : () => addMoneyToGoal(goal),
+              icon: const Icon(Icons.add_rounded, size: 16),
+              label: Text(isCompleted ? 'Goal Reached' : 'Deposit Money'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildModernExpenseTile(Expense expense, bool isDark) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.04),
+        ),
+      ),
+      child: Row(
+        children: [
+          CircleAvatar(
+            radius: 20,
+            backgroundColor: (colors[expense.category] ?? Colors.teal).withValues(alpha: 0.15),
+            child: Icon(
+              Icons.shopping_bag_outlined,
+              color: colors[expense.category] ?? Colors.teal,
+              size: 20,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  expense.title,
+                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                ),
+                Text(
+                  '${expense.category} • ${expense.date.day}/${expense.date.month}/${expense.date.year}',
+                  style: TextStyle(
+                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Text(
+                '-₹${expense.amount.toStringAsFixed(2)}',
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 14,
+                  color: Colors.redAccent,
+                ),
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  GestureDetector(
+                    onTap: () => editExpense(expense),
+                    child: const Icon(Icons.edit_outlined, size: 16, color: Colors.blue),
+                  ),
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    onTap: () => deleteExpense(expense),
+                    child: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyPlaceholder(String text, bool isDark) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(color: isDark ? Colors.grey[500] : Colors.grey[600], fontSize: 13),
+      ),
+    );
+  }
+}
