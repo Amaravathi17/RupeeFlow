@@ -1,5 +1,26 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
+
+class SplitRecord {
+  final String id;
+  final String title;
+  final String friendName;
+  final double totalAmount;
+  final double friendShare;
+  final bool isSettled;
+  final DateTime date;
+
+  SplitRecord({
+    required this.id,
+    required this.title,
+    required this.friendName,
+    required this.totalAmount,
+    required this.friendShare,
+    required this.isSettled,
+    required this.date,
+  });
+}
 
 class SplitExpenseScreen extends StatefulWidget {
   const SplitExpenseScreen({super.key});
@@ -9,278 +30,393 @@ class SplitExpenseScreen extends StatefulWidget {
 }
 
 class _SplitExpenseScreenState extends State<SplitExpenseScreen> {
-  final _billTitleController = TextEditingController();
-  final _totalAmountController = TextEditingController();
-  final _myUpiController = TextEditingController();
-  final _friendNameController = TextEditingController();
+  final List<SplitRecord> _splits = [];
+  bool _isLoading = true;
+  String _filter = 'All';
 
-  final List<String> _friends = ['You'];
+  User get _user => FirebaseAuth.instance.currentUser!;
 
-  void _addFriend() {
-    final name = _friendNameController.text.trim();
-    if (name.isNotEmpty && !_friends.contains(name)) {
-      setState(() {
-        _friends.add(name);
-        _friendNameController.clear();
-      });
-    }
+  CollectionReference get _splitsRef => FirebaseFirestore.instance
+      .collection('users')
+      .doc(_user.uid)
+      .collection('splits');
+
+  CollectionReference get _expensesRef => FirebaseFirestore.instance
+      .collection('users')
+      .doc(_user.uid)
+      .collection('expenses');
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSplits();
   }
 
-  void _removeFriend(int index) {
-    if (index == 0) return; // 'You' cannot be removed
-    setState(() {
-      _friends.removeAt(index);
-    });
+  DateTime _parseDate(dynamic raw) {
+    if (raw is Timestamp) return raw.toDate();
+    if (raw is int) return DateTime.fromMillisecondsSinceEpoch(raw);
+    return DateTime.now();
   }
 
-  double get _splitAmount {
-    final total = double.tryParse(_totalAmountController.text.trim()) ?? 0.0;
-    if (_friends.isEmpty || total <= 0) return 0.0;
-    return total / _friends.length;
-  }
-
-  Future<void> _shareOnWhatsApp(String friendName, double amount) async {
-    final billTitle = _billTitleController.text.trim().isEmpty
-        ? 'Bill'
-        : _billTitleController.text.trim();
-    final upiId = _myUpiController.text.trim();
-
-    String message =
-        "Hey $friendName! Your share for *$billTitle* is *₹${amount.toStringAsFixed(0)}*.\n";
-
-    if (upiId.isNotEmpty) {
-      message += "You can pay me via UPI: *$upiId*";
-    }
-
-    final url = Uri.parse("https://wa.me/?text=${Uri.encodeComponent(message)}");
-    if (await canLaunchUrl(url)) {
-      await launchUrl(url, mode: LaunchMode.externalApplication);
-    } else {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not open WhatsApp')),
+  Future<void> _loadSplits() async {
+    try {
+      final snap = await _splitsRef.get();
+      final loaded = snap.docs.map((doc) {
+        final data = doc.data() as Map<String, dynamic>;
+        return SplitRecord(
+          id: doc.id,
+          title: data['title'] as String? ?? 'Split Bill',
+          friendName: data['friendName'] as String? ?? 'Friend',
+          totalAmount: (data['totalAmount'] as num?)?.toDouble() ?? 0.0,
+          friendShare: (data['friendShare'] as num?)?.toDouble() ?? 0.0,
+          isSettled: data['isSettled'] as bool? ?? false,
+          date: _parseDate(data['createdAt']),
         );
+      }).toList()
+        ..sort((a, b) => b.date.compareTo(a.date));
+
+      if (!mounted) return;
+      setState(() {
+        _splits
+          ..clear()
+          ..addAll(loaded);
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _showMsg('Could not load splits: $e');
+    }
+  }
+
+  void _showMsg(String msg) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _addSplitDialog() async {
+    final titleCtrl = TextEditingController();
+    final friendCtrl = TextEditingController();
+    final totalCtrl = TextEditingController();
+    String category = 'Food';
+    bool logMyShare = true;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (dialogCtx, setDialogState) {
+            final parsedTotal = double.tryParse(totalCtrl.text.trim()) ?? 0.0;
+            final half = parsedTotal > 0 ? parsedTotal / 2 : 0.0;
+
+            return AlertDialog(
+              scrollable: true,
+              title: const Text('Split an Expense (50/50)'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: titleCtrl,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(
+                      labelText: 'Description (e.g., Dinner, Cab)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: friendCtrl,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(
+                      labelText: 'Friend Name',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: totalCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    onChanged: (_) => setDialogState(() {}),
+                    decoration: const InputDecoration(
+                      labelText: 'Total Bill Amount (₹)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  if (half > 0) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Your share: ₹${half.toStringAsFixed(2)} • Friend owes: ₹${half.toStringAsFixed(2)}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF0F766E),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Log my share to Expenses'),
+                    value: logMyShare,
+                    activeThumbColor: const Color(0xFF0D9488),
+                    onChanged: (v) => setDialogState(() => logMyShare = v),
+                  ),
+                  if (logMyShare)
+                    DropdownButtonFormField<String>(
+                      initialValue: category,
+                      decoration: const InputDecoration(
+                        labelText: 'Expense Category',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: ['Food', 'Travel', 'Shopping', 'Bills', 'Other']
+                          .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setDialogState(() => category = v);
+                      },
+                    ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogCtx, false),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () {
+                    final t = titleCtrl.text.trim();
+                    final f = friendCtrl.text.trim();
+                    final amt = double.tryParse(totalCtrl.text.trim());
+                    if (t.isEmpty || f.isEmpty || amt == null || !amt.isFinite || amt <= 0) {
+                      _showMsg('Fill in valid split details');
+                      return;
+                    }
+                    Navigator.pop(dialogCtx, true);
+                  },
+                  child: const Text('Split'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (confirmed == true) {
+      final title = titleCtrl.text.trim();
+      final friend = friendCtrl.text.trim();
+      final totalAmount = double.parse(totalCtrl.text.trim());
+      final halfShare = totalAmount / 2;
+
+      try {
+        await _splitsRef.add({
+          'title': title,
+          'friendName': friend,
+          'totalAmount': totalAmount,
+          'friendShare': halfShare,
+          'isSettled': false,
+          'createdAt': Timestamp.fromDate(DateTime.now()),
+        });
+
+        if (logMyShare) {
+          await _expensesRef.add({
+            'title': '$title (My Split Share)',
+            'category': category,
+            'amount': halfShare,
+            'createdAt': Timestamp.fromDate(DateTime.now()),
+          });
+        }
+
+        await _loadSplits();
+        _showMsg(
+          logMyShare
+              ? 'Split saved & ₹${halfShare.toStringAsFixed(0)} logged to your expenses'
+              : 'Split saved',
+        );
+      } catch (e) {
+        _showMsg('Failed to save split: $e');
       }
     }
   }
 
-  @override
-  void dispose() {
-    _billTitleController.dispose();
-    _totalAmountController.dispose();
-    _myUpiController.dispose();
-    _friendNameController.dispose();
-    super.dispose();
+  Future<void> _toggleSettled(SplitRecord item) async {
+    try {
+      await _splitsRef.doc(item.id).update({'isSettled': !item.isSettled});
+      await _loadSplits();
+      _showMsg(item.isSettled ? 'Marked as Pending' : 'Marked as Settled!');
+    } catch (e) {
+      _showMsg('Could not update status: $e');
+    }
+  }
+
+  Future<void> _deleteSplit(SplitRecord item) async {
+    try {
+      await _splitsRef.doc(item.id).delete();
+      await _loadSplits();
+      _showMsg('Split deleted');
+    } catch (e) {
+      _showMsg('Could not delete split: $e');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final splitVal = _splitAmount;
+    final pendingTotal = _splits
+        .where((s) => !s.isSettled)
+        .fold(0.0, (sum, s) => sum + s.friendShare);
+
+    final visibleSplits = _splits.where((s) {
+      if (_filter == 'Pending') return !s.isSettled;
+      if (_filter == 'Settled') return s.isSettled;
+      return true;
+    }).toList();
 
     return Scaffold(
-      backgroundColor: isDark ? const Color(0xFF121212) : const Color(0xFFF7F9FB),
+      backgroundColor: isDark ? const Color(0xFF111518) : const Color(0xFFF2F7F6),
       appBar: AppBar(
         title: const Text('Split Expenses', style: TextStyle(fontWeight: FontWeight.bold)),
+        backgroundColor: Colors.transparent,
+        elevation: 0,
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          // 1. Bill Details Card
-          Container(
-            padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.04),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+      floatingActionButton: FloatingActionButton.extended(
+        backgroundColor: const Color(0xFF0F766E),
+        foregroundColor: Colors.white,
+        onPressed: _addSplitDialog,
+        icon: const Icon(Icons.group_add_rounded),
+        label: const Text('New Split', style: TextStyle(fontWeight: FontWeight.bold)),
+      ),
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(18, 8, 18, 90),
               children: [
-                const Text(
-                  'Bill Information',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: _billTitleController,
-                  decoration: InputDecoration(
-                    labelText: 'Bill Title (e.g. Dinner, Movie, Groceries)',
-                    prefixIcon: const Icon(Icons.receipt_long_rounded),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                Container(
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF0F766E), Color(0xFF0D9488)],
+                    ),
+                    borderRadius: BorderRadius.circular(20),
                   ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _totalAmountController,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  onChanged: (_) => setState(() {}),
-                  decoration: InputDecoration(
-                    labelText: 'Total Amount (₹)',
-                    prefixIcon: const Icon(Icons.currency_rupee),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _myUpiController,
-                  decoration: InputDecoration(
-                    labelText: 'Your UPI ID (Optional - for payment link)',
-                    prefixIcon: const Icon(Icons.payment_rounded),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 20),
-
-          // 2. Friends / Members List Card
-          Container(
-            padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.04),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text(
-                      'Group Members',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                    ),
-                    Text(
-                      '${_friends.length} People',
-                      style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.teal),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _friendNameController,
-                        decoration: InputDecoration(
-                          labelText: 'Add Friend Name',
-                          prefixIcon: const Icon(Icons.person_add_alt_1_rounded),
-                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                        ),
-                        onSubmitted: (_) => _addFriend(),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: _addFriend,
-                      style: FilledButton.styleFrom(
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-                      ),
-                      child: const Icon(Icons.add),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: List.generate(_friends.length, (idx) {
-                    final name = _friends[idx];
-                    return Chip(
-                      avatar: CircleAvatar(
-                        backgroundColor: Colors.teal.withValues(alpha: 0.2),
-                        child: Text(name[0].toUpperCase(), style: const TextStyle(fontSize: 12)),
-                      ),
-                      label: Text(name),
-                      deleteIcon: idx == 0 ? null : const Icon(Icons.close, size: 16),
-                      onDeleted: idx == 0 ? null : () => _removeFriend(idx),
-                    );
-                  }),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 20),
-
-          // 3. Split Summary & Share Actions
-          if (splitVal > 0) ...[
-            Container(
-              padding: const EdgeInsets.all(18),
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Color(0xFF0F766E), Color(0xFF14B8A6)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text('Each Person Pays', style: TextStyle(color: Colors.white70, fontSize: 13)),
-                      SizedBox(height: 4),
-                      Text('Equal Split', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Pending to Receive',
+                            style: TextStyle(color: Colors.white70, fontSize: 13),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '₹${pendingTotal.toStringAsFixed(2)}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 28,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const Icon(Icons.handshake_rounded, color: Colors.white70, size: 38),
                     ],
                   ),
-                  Text(
-                    '₹${splitVal.toStringAsFixed(2)}',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 26,
-                      fontWeight: FontWeight.bold,
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: ['All', 'Pending', 'Settled'].map((tab) {
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text(tab),
+                        selected: _filter == tab,
+                        selectedColor: const Color(0xFF0D9488).withValues(alpha: 0.2),
+                        onSelected: (_) => setState(() => _filter = tab),
+                      ),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 14),
+                if (visibleSplits.isEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(24),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: isDark ? const Color(0xFF1A1F24) : Colors.white,
+                      borderRadius: BorderRadius.circular(16),
                     ),
-                  ),
-                ],
-              ),
+                    child: const Text('No split bills in this view.'),
+                  )
+                else
+                  ...visibleSplits.map((item) {
+                    final statusColor =
+                        item.isSettled ? const Color(0xFF16A34A) : const Color(0xFFF59E0B);
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1A1F24) : Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: statusColor.withValues(alpha: 0.28)),
+                      ),
+                      child: Row(
+                        children: [
+                          CircleAvatar(
+                            backgroundColor: statusColor.withValues(alpha: 0.14),
+                            child: Text(
+                              item.friendName.isNotEmpty
+                                  ? item.friendName[0].toUpperCase()
+                                  : 'F',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: statusColor,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${item.title} • ${item.friendName}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Total ₹${item.totalAmount.toStringAsFixed(0)} • Share ₹${item.friendShare.toStringAsFixed(0)}',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () => _toggleSettled(item),
+                            child: Text(
+                              item.isSettled ? 'Settled ✓' : 'Settle',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: statusColor,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.delete_outline, color: Colors.redAccent, size: 20),
+                            onPressed: () => _deleteSplit(item),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+              ],
             ),
-            const SizedBox(height: 20),
-            const Text(
-              'Share Reminder to Friends',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 10),
-            ..._friends.where((name) => name != 'You').map((friend) {
-              return Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                decoration: BoxDecoration(
-                  color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.04),
-                  ),
-                ),
-                child: ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: Colors.teal.withValues(alpha: 0.15),
-                    child: Text(friend[0].toUpperCase(), style: const TextStyle(color: Colors.teal)),
-                  ),
-                  title: Text(friend, style: const TextStyle(fontWeight: FontWeight.w600)),
-                  subtitle: Text('Owes ₹${splitVal.toStringAsFixed(0)}'),
-                  trailing: FilledButton.tonalIcon(
-                    onPressed: () => _shareOnWhatsApp(friend, splitVal),
-                    icon: const Icon(Icons.share_rounded, size: 16),
-                    label: const Text('WhatsApp'),
-                  ),
-                ),
-              );
-            }),
-          ],
-          const SizedBox(height: 30),
-        ],
-      ),
     );
   }
 }

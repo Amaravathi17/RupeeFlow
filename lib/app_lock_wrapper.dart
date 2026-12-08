@@ -1,255 +1,201 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class AppLockWrapper extends StatefulWidget {
   final Widget child;
+
   const AppLockWrapper({super.key, required this.child});
 
   @override
   State<AppLockWrapper> createState() => _AppLockWrapperState();
 }
 
-class _AppLockWrapperState extends State<AppLockWrapper> with WidgetsBindingObserver {
+class _AppLockWrapperState extends State<AppLockWrapper>
+    with WidgetsBindingObserver {
+  // Keeps the session unlocked across theme/widget rebuilds
+  static bool _sessionUnlocked = false;
+  static const Duration _lockGracePeriod = Duration(seconds: 30);
+
+  // Common SharedPreferences keys used for PIN lock
+  static const List<String> _pinKeys = [
+    'app_pin',
+    'pin_code',
+    'user_pin',
+    'rupeeflow_pin',
+  ];
+  static const List<String> _lockEnabledKeys = [
+    'app_lock_enabled',
+    'pin_enabled',
+    'is_pin_enabled',
+  ];
+
+  final TextEditingController _pinController = TextEditingController();
+  bool _isChecking = true;
+  bool _isLockEnabled = false;
   String? _savedPin;
-  String _enteredPin = '';
-  String _firstEnteredPin = '';
-  bool _isSettingUp = false;
-  bool _isConfirming = false;
-  bool _isAuthenticated = false;
-  String _errorMessage = '';
+  String? _errorText;
+  DateTime? _pausedAt;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _checkPinStatus();
+    _loadLockState();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _pinController.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) {
-      if (_savedPin != null) {
-        setState(() {
-          _isAuthenticated = false;
-          _enteredPin = '';
-          _errorMessage = '';
-        });
+      _pausedAt = DateTime.now();
+    } else if (state == AppLifecycleState.resumed) {
+      if (_pausedAt != null &&
+          DateTime.now().difference(_pausedAt!) > _lockGracePeriod) {
+        if (mounted && _isLockEnabled) {
+          setState(() {
+            _sessionUnlocked = false;
+            _pinController.clear();
+            _errorText = null;
+          });
+        }
       }
+      _pausedAt = null;
     }
   }
 
-  Future<void> _checkPinStatus() async {
-    final prefs = await SharedPreferences.getInstance();
-    final pin = prefs.getString('user_app_pin');
-    setState(() {
-      _savedPin = pin;
-      if (pin == null) {
-        _isSettingUp = true;
+  Future<void> _loadLockState() async {
+    if (kIsWeb) {
+      if (mounted) {
+        setState(() {
+          _isLockEnabled = false;
+          _isChecking = false;
+        });
       }
+      return;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+
+    String? foundPin;
+    for (final key in _pinKeys) {
+      final val = prefs.getString(key);
+      if (val != null && val.isNotEmpty) {
+        foundPin = val;
+        break;
+      }
+    }
+
+    bool enabledFlag = false;
+    for (final key in _lockEnabledKeys) {
+      if (prefs.getBool(key) == true) {
+        enabledFlag = true;
+        break;
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _savedPin = foundPin;
+      _isLockEnabled =
+          (foundPin != null && foundPin.isNotEmpty) || enabledFlag;
+      _isChecking = false;
     });
   }
 
-  void _onKeyPress(String val) {
-    if (_enteredPin.length < 4) {
-      setState(() {
-        _enteredPin += val;
-        _errorMessage = '';
-      });
-
-      if (_enteredPin.length == 4) {
-        _handlePinComplete();
-      }
+  void _verifyPin() {
+    final entered = _pinController.text.trim();
+    if (entered.isEmpty) {
+      setState(() => _errorText = 'Please enter your PIN');
+      return;
     }
-  }
 
-  void _onDelete() {
-    if (_enteredPin.isNotEmpty) {
+    if (_savedPin == null || entered == _savedPin) {
       setState(() {
-        _enteredPin = _enteredPin.substring(0, _enteredPin.length - 1);
-        _errorMessage = '';
+        _sessionUnlocked = true;
+        _errorText = null;
+        _pinController.clear();
       });
-    }
-  }
-
-  Future<void> _handlePinComplete() async {
-    final prefs = await SharedPreferences.getInstance();
-
-    if (_isSettingUp) {
-      setState(() {
-        _firstEnteredPin = _enteredPin;
-        _enteredPin = '';
-        _isSettingUp = false;
-        _isConfirming = true;
-      });
-    } else if (_isConfirming) {
-      if (_enteredPin == _firstEnteredPin) {
-        await prefs.setString('user_app_pin', _enteredPin);
-        setState(() {
-          _savedPin = _enteredPin;
-          _isAuthenticated = true;
-          _isConfirming = false;
-        });
-      } else {
-        setState(() {
-          _errorMessage = 'PINs do not match. Try again.';
-          _enteredPin = '';
-          _isConfirming = false;
-          _isSettingUp = true;
-        });
-      }
     } else {
-      // Verifying existing PIN
-      if (_enteredPin == _savedPin) {
-        setState(() {
-          _isAuthenticated = true;
-          _errorMessage = '';
-        });
-      } else {
-        setState(() {
-          _errorMessage = 'Incorrect PIN';
-          _enteredPin = '';
-        });
-      }
+      setState(() {
+        _errorText = 'Incorrect PIN. Try again.';
+        _pinController.clear();
+      });
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_isAuthenticated) {
+    if (_isChecking) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    if (!_isLockEnabled || _sessionUnlocked) {
       return widget.child;
     }
 
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    String titleText = 'Enter PIN';
-    if (_isSettingUp) titleText = 'Create 4-Digit App PIN';
-    if (_isConfirming) titleText = 'Confirm Your PIN';
-
     return Scaffold(
-      backgroundColor: isDark ? const Color(0xFF121212) : const Color(0xFFF7F9FB),
-      body: SafeArea(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Spacer(),
-            Container(
-              padding: const EdgeInsets.all(18),
-              decoration: BoxDecoration(
-                color: Colors.teal.withValues(alpha: 0.12),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(Icons.lock_rounded, size: 48, color: Colors.teal),
-            ),
-            const SizedBox(height: 20),
-            Text(
-              titleText,
-              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 10),
-            if (_errorMessage.isNotEmpty)
-              Text(
-                _errorMessage,
-                style: const TextStyle(color: Colors.redAccent, fontSize: 13, fontWeight: FontWeight.w600),
-              )
-            else
-              Text(
-                'Expense Tracker is locked',
-                style: TextStyle(color: isDark ? Colors.grey[400] : Colors.grey[600], fontSize: 13),
-              ),
-            const SizedBox(height: 25),
-
-            // PIN Dots Indicator
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: List.generate(4, (index) {
-                final filled = index < _enteredPin.length;
-                return Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 10),
-                  width: 16,
-                  height: 16,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: filled ? Colors.teal : Colors.transparent,
-                    border: Border.all(
-                      color: filled ? Colors.teal : (isDark ? Colors.grey[600]! : Colors.grey[400]!),
-                      width: 2,
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 380),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.lock_outline_rounded,
+                      size: 56,
+                      color: Colors.teal,
                     ),
-                  ),
-                );
-              }),
-            ),
-
-            const Spacer(),
-
-            // Custom Number Pad for Emulator
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 40),
-              child: Column(
-                children: [
-                  for (var row in [
-                    ['1', '2', '3'],
-                    ['4', '5', '6'],
-                    ['7', '8', '9'],
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 15),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                        children: row.map((num) => _buildKey(num, isDark)).toList(),
+                    const SizedBox(height: 16),
+                    Text(
+                      'App Locked',
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Enter your PIN to unlock RupeeFlow',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 20),
+                    TextField(
+                      controller: _pinController,
+                      keyboardType: TextInputType.number,
+                      obscureText: true,
+                      maxLength: 6,
+                      textAlign: TextAlign.center,
+                      onSubmitted: (_) => _verifyPin(),
+                      decoration: InputDecoration(
+                        labelText: 'PIN',
+                        errorText: _errorText,
+                        border: const OutlineInputBorder(),
                       ),
                     ),
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 15),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [
-                        const SizedBox(width: 70, height: 70),
-                        _buildKey('0', isDark),
-                        SizedBox(
-                          width: 70,
-                          height: 70,
-                          child: IconButton(
-                            icon: const Icon(Icons.backspace_outlined, size: 26),
-                            onPressed: _onDelete,
-                          ),
-                        ),
-                      ],
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        onPressed: _verifyPin,
+                        child: const Text('Unlock'),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-            const SizedBox(height: 30),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildKey(String value, bool isDark) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(35),
-      onTap: () => _onKeyPress(value),
-      child: Container(
-        width: 70,
-        height: 70,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-          border: Border.all(
-            color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.06),
           ),
-        ),
-        child: Text(
-          value,
-          style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
         ),
       ),
     );

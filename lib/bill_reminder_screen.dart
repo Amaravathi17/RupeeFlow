@@ -1,7 +1,24 @@
-import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'notification_service.dart';
+import 'package:flutter/material.dart';
+
+class BillItem {
+  final String id;
+  final String title;
+  final double amount;
+  final DateTime dueDate;
+  final bool isRecurring;
+  final bool isPaid;
+
+  BillItem({
+    required this.id,
+    required this.title,
+    required this.amount,
+    required this.dueDate,
+    required this.isRecurring,
+    required this.isPaid,
+  });
+}
 
 class BillReminderScreen extends StatefulWidget {
   const BillReminderScreen({super.key});
@@ -11,347 +28,361 @@ class BillReminderScreen extends StatefulWidget {
 }
 
 class _BillReminderScreenState extends State<BillReminderScreen> {
-  final User? user = FirebaseAuth.instance.currentUser;
+  final List<BillItem> _bills = [];
+  bool _isLoading = true;
 
-  CollectionReference get _billsCollection => FirebaseFirestore.instance
+  User get _user => FirebaseAuth.instance.currentUser!;
+
+  CollectionReference get _billsRef => FirebaseFirestore.instance
       .collection('users')
-      .doc(user!.uid)
+      .doc(_user.uid)
       .collection('bills');
 
-  void _showAddBillDialog() {
-    final titleController = TextEditingController();
-    final amountController = TextEditingController();
-    String category = 'Utilities';
-    DateTime selectedDate = DateTime.now().add(const Duration(days: 3));
+  CollectionReference get _expensesRef => FirebaseFirestore.instance
+      .collection('users')
+      .doc(_user.uid)
+      .collection('expenses');
 
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setModalState) {
-          return Padding(
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
-              top: 24,
-              left: 20,
-              right: 20,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text(
-                  'Add Bill / Subscription',
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: titleController,
-                  decoration: InputDecoration(
-                    labelText: 'Bill Name (e.g., Electricity, Netflix)',
-                    prefixIcon: const Icon(Icons.receipt_outlined),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: amountController,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: InputDecoration(
-                    labelText: 'Amount (₹)',
-                    prefixIcon: const Icon(Icons.currency_rupee),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  initialValue: category,
-                  decoration: InputDecoration(
-                    labelText: 'Category',
-                    prefixIcon: const Icon(Icons.category_outlined),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  items: ['Utilities', 'Subscription', 'Rent', 'Credit Card', 'Insurance', 'Other']
-                      .map((cat) => DropdownMenuItem(value: cat, child: Text(cat)))
-                      .toList(),
-                  onChanged: (val) {
-                    if (val != null) setModalState(() => category = val);
-                  },
-                ),
-                const SizedBox(height: 12),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.calendar_today_rounded, color: Colors.teal),
-                  title: const Text('Due Date', style: TextStyle(fontWeight: FontWeight.w600)),
-                  subtitle: Text('${selectedDate.day}/${selectedDate.month}/${selectedDate.year}'),
-                  trailing: TextButton(
-                    child: const Text('Change'),
-                    onPressed: () async {
-                      final picked = await showDatePicker(
-                        context: context,
-                        initialDate: selectedDate,
-                        firstDate: DateTime.now(),
-                        lastDate: DateTime.now().add(const Duration(days: 365)),
-                      );
-                      if (picked != null) {
-                        setModalState(() => selectedDate = picked);
-                      }
-                    },
-                  ),
-                ),
-                const SizedBox(height: 18),
-                FilledButton(
-                  onPressed: () async {
-                    final title = titleController.text.trim();
-                    final amount = double.tryParse(amountController.text.trim()) ?? 0.0;
-                    if (title.isEmpty || amount <= 0) return;
-
-                    // 1. Save doc to Firestore
-                    final newDoc = await _billsCollection.add({
-                      'title': title,
-                      'amount': amount,
-                      'category': category,
-                      'dueDate': Timestamp.fromDate(selectedDate),
-                      'isPaid': false,
-                      'createdAt': FieldValue.serverTimestamp(),
-                    });
-
-                    // 2. Schedule exact notification alarm
-                    await NotificationService.scheduleBillReminder(
-                      id: newDoc.id.hashCode,
-                      title: title,
-                      amount: amount,
-                      dueDate: selectedDate,
-                    );
-
-                    if (ctx.mounted) Navigator.pop(ctx);
-                  },
-                  child: const Text('Save & Set Reminder'),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
+  @override
+  void initState() {
+    super.initState();
+    _loadBills();
   }
 
-  Future<void> _togglePaidStatus(DocumentSnapshot doc, bool currentStatus) async {
-    final data = doc.data() as Map<String, dynamic>;
-    final newStatus = !currentStatus;
+  DateTime _parseDate(dynamic raw) {
+    if (raw is Timestamp) return raw.toDate();
+    if (raw is int) return DateTime.fromMillisecondsSinceEpoch(raw);
+    if (raw is String) return DateTime.tryParse(raw) ?? DateTime.now();
+    return DateTime.now();
+  }
 
-    await doc.reference.update({'isPaid': newStatus});
+  Future<void> _loadBills() async {
+    try {
+      final snap = await _billsRef.get();
+      final loaded = snap.docs.map((doc) {
+        final data = doc.data() as Map<String, dynamic>;
+        return BillItem(
+          id: doc.id,
+          title: data['title'] as String? ?? 'Bill',
+          amount: (data['amount'] as num?)?.toDouble() ?? 0.0,
+          dueDate: _parseDate(data['dueDate']),
+          isRecurring: data['isRecurring'] as bool? ?? true,
+          isPaid: data['isPaid'] as bool? ?? false,
+        );
+      }).toList()
+        ..sort((a, b) => a.dueDate.compareTo(b.dueDate));
 
-    if (newStatus) {
-      // Bill marked as paid: cancel upcoming notification
-      await NotificationService.cancelReminder(doc.id.hashCode);
-    } else {
-      // Re-scheduled if marked unpaid again
-      final dueDate = (data['dueDate'] as Timestamp).toDate();
-      final amount = (data['amount'] as num).toDouble();
-      final title = data['title'] as String;
-
-      await NotificationService.scheduleBillReminder(
-        id: doc.id.hashCode,
-        title: title,
-        amount: amount,
-        dueDate: dueDate,
-      );
+      if (!mounted) return;
+      setState(() {
+        _bills
+          ..clear()
+          ..addAll(loaded);
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _showMsg('Could not load bills: $e');
     }
   }
 
-  Future<void> _deleteBill(DocumentSnapshot doc) async {
-    await NotificationService.cancelReminder(doc.id.hashCode);
-    await doc.reference.delete();
+  void _showMsg(String msg) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _addBillDialog() async {
+    final titleCtrl = TextEditingController();
+    final amountCtrl = TextEditingController();
+    DateTime pickedDate = DateTime.now().add(const Duration(days: 3));
+    bool isRecurring = true;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (dialogCtx, setDialogState) {
+            return AlertDialog(
+              scrollable: true,
+              title: const Text('Add Bill / Subscription'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: titleCtrl,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(
+                      labelText: 'Bill Name (e.g., Wi-Fi, Rent, Electricity)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: amountCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'Amount (₹)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.event_rounded, color: Color(0xFF0D9488)),
+                    title: Text(
+                      'Due: ${pickedDate.day}/${pickedDate.month}/${pickedDate.year}',
+                    ),
+                    trailing: TextButton(
+                      onPressed: () async {
+                        final chosen = await showDatePicker(
+                          context: dialogCtx,
+                          initialDate: pickedDate,
+                          firstDate: DateTime(2020),
+                          lastDate: DateTime(2100),
+                        );
+                        if (chosen != null) {
+                          setDialogState(() => pickedDate = chosen);
+                        }
+                      },
+                      child: const Text('Change'),
+                    ),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Monthly Recurring Bill'),
+                    subtitle: const Text('Auto-rolls to next month when paid'),
+                    value: isRecurring,
+                    activeThumbColor: const Color(0xFF0D9488),
+                    onChanged: (v) => setDialogState(() => isRecurring = v),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogCtx, false),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () {
+                    final title = titleCtrl.text.trim();
+                    final amt = double.tryParse(amountCtrl.text.trim());
+                    if (title.isEmpty || amt == null || !amt.isFinite || amt <= 0) {
+                      _showMsg('Enter valid bill details');
+                      return;
+                    }
+                    Navigator.pop(dialogCtx, true);
+                  },
+                  child: const Text('Save'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (saved == true) {
+      try {
+        await _billsRef.add({
+          'title': titleCtrl.text.trim(),
+          'amount': double.parse(amountCtrl.text.trim()),
+          'dueDate': Timestamp.fromDate(pickedDate),
+          'isRecurring': isRecurring,
+          'isPaid': false,
+        });
+        await _loadBills();
+        _showMsg('Bill reminder added');
+      } catch (e) {
+        _showMsg('Failed to add bill: $e');
+      }
+    }
+  }
+
+  Future<void> _markBillAsPaid(BillItem bill) async {
+    try {
+      // 1. Auto-log into Home expenses under "Bills"
+      await _expensesRef.add({
+        'title': '${bill.title} (Bill)',
+        'category': 'Bills',
+        'amount': bill.amount,
+        'createdAt': Timestamp.fromDate(DateTime.now()),
+      });
+
+      // 2. Roll recurring bill to next month or mark one-time bill paid
+      if (bill.isRecurring) {
+        final nextDue = DateTime(
+          bill.dueDate.year,
+          bill.dueDate.month + 1,
+          bill.dueDate.day,
+        );
+        await _billsRef.doc(bill.id).update({
+          'dueDate': Timestamp.fromDate(nextDue),
+          'isPaid': false,
+        });
+        _showMsg(
+          'Logged ₹${bill.amount.toStringAsFixed(0)} to Expenses & moved due date to${nextDue.day}/${nextDue.month}/${nextDue.year}',
+        );
+      } else {
+        await _billsRef.doc(bill.id).update({'isPaid': true});
+        _showMsg('Logged ₹${bill.amount.toStringAsFixed(0)} to Expenses & marked Paid');
+      }
+
+      await _loadBills();
+    } catch (e) {
+      _showMsg('Could not process payment: $e');
+    }
+  }
+
+  Future<void> _deleteBill(BillItem bill) async {
+    try {
+      await _billsRef.doc(bill.id).delete();
+      await _loadBills();
+      _showMsg('Bill deleted');
+    } catch (e) {
+      _showMsg('Could not delete bill: $e');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final upcomingTotal = _bills
+        .where((b) => !b.isPaid)
+        .fold(0.0, (sum, b) => sum + b.amount);
 
     return Scaffold(
+      backgroundColor: isDark ? const Color(0xFF111518) : const Color(0xFFF2F7F6),
       appBar: AppBar(
-        title: const Text('Bills & Reminders', style: TextStyle(fontWeight: FontWeight.bold)),
+        title: const Text('Bills & Subscriptions', style: TextStyle(fontWeight: FontWeight.bold)),
+        backgroundColor: Colors.transparent,
+        elevation: 0,
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: _showAddBillDialog,
-        icon: const Icon(Icons.add_alarm_rounded),
-        label: const Text('Add Reminder'),
-        backgroundColor: Colors.teal,
+        backgroundColor: const Color(0xFF0F766E),
         foregroundColor: Colors.white,
+        onPressed: _addBillDialog,
+        icon: const Icon(Icons.add_rounded),
+        label: const Text('Add Bill', style: TextStyle(fontWeight: FontWeight.bold)),
       ),
-      body: StreamBuilder<QuerySnapshot>(
-        stream: _billsCollection.orderBy('dueDate').snapshots(),
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          final docs = snapshot.data?.docs ?? [];
-
-          if (docs.isEmpty) {
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(32),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(
-                      Icons.notifications_off_outlined,
-                      size: 64,
-                      color: isDark ? Colors.grey[600] : Colors.grey[400],
-                    ),
-                    const SizedBox(height: 16),
-                    const Text(
-                      'No upcoming bills',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'Add electricity, rent, or OTT subscriptions to receive timely reminder alarms.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: isDark ? Colors.grey[400] : Colors.grey[600], fontSize: 13),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }
-
-          return ListView.builder(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 90),
-            itemCount: docs.length,
-            itemBuilder: (context, index) {
-              final doc = docs[index];
-              final data = doc.data() as Map<String, dynamic>;
-              final title = data['title'] ?? 'Bill';
-              final amount = (data['amount'] as num?)?.toDouble() ?? 0.0;
-              final category = data['category'] ?? 'Utilities';
-              final isPaid = data['isPaid'] ?? false;
-              final dueDate = (data['dueDate'] as Timestamp?)?.toDate() ?? DateTime.now();
-
-              final now = DateTime.now();
-              final today = DateTime(now.year, now.month, now.day);
-              final billDay = DateTime(dueDate.year, dueDate.month, dueDate.day);
-              final difference = billDay.difference(today).inDays;
-
-              String statusText;
-              Color statusColor;
-
-              if (isPaid) {
-                statusText = 'Paid';
-                statusColor = Colors.green;
-              } else if (difference < 0) {
-                statusText = 'Overdue by ${-difference}d';
-                statusColor = Colors.redAccent;
-              } else if (difference == 0) {
-                statusText = 'Due Today';
-                statusColor = Colors.orange;
-              } else {
-                statusText = 'Due in ${difference}d';
-                statusColor = Colors.teal;
-              }
-
-              return Dismissible(
-                key: Key(doc.id),
-                direction: DismissDirection.endToStart,
-                background: Container(
-                  alignment: Alignment.centerRight,
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(18, 8, 18, 90),
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    color: Colors.redAccent,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: const Icon(Icons.delete, color: Colors.white),
-                ),
-                onDismissed: (_) => _deleteBill(doc),
-                child: Container(
-                  margin: const EdgeInsets.only(bottom: 12),
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(
-                      color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.04),
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF0F766E), Color(0xFF0D9488)],
                     ),
+                    borderRadius: BorderRadius.circular(20),
                   ),
                   child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      IconButton(
-                        icon: Icon(
-                          isPaid ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
-                          color: isPaid ? Colors.green : Colors.grey,
-                          size: 26,
-                        ),
-                        onPressed: () => _togglePaidStatus(doc, isPaid),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              title,
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 15,
-                                decoration: isPaid ? TextDecoration.lineThrough : null,
-                                color: isPaid
-                                    ? Colors.grey
-                                    : (isDark ? Colors.white : Colors.black87),
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '$category • ${dueDate.day}/${dueDate.month}/${dueDate.year}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: isDark ? Colors.grey[400] : Colors.grey[600],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
                       Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            '₹${amount.toStringAsFixed(0)}',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
-                              color: isPaid ? Colors.grey : (isDark ? Colors.white : Colors.black),
-                            ),
+                          const Text(
+                            'Upcoming Bills Due',
+                            style: TextStyle(color: Colors.white70, fontSize: 13),
                           ),
-                          const SizedBox(height: 4),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: statusColor.withValues(alpha: 0.12),
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Text(
-                              statusText,
-                              style: TextStyle(
-                                color: statusColor,
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                              ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '₹${upcomingTotal.toStringAsFixed(2)}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 28,
+                              fontWeight: FontWeight.bold,
                             ),
                           ),
                         ],
                       ),
+                      const Icon(Icons.receipt_long_rounded, color: Colors.white70, size: 38),
                     ],
                   ),
                 ),
-              );
-            },
-          );
-        },
-      ),
+                const SizedBox(height: 20),
+                if (_bills.isEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(24),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: isDark ? const Color(0xFF1A1F24) : Colors.white,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: const Text('No bills added yet. Tap "+ Add Bill" to start.'),
+                  )
+                else
+                  ..._bills.map((bill) {
+                    final isOverdue =
+                        !bill.isPaid && bill.dueDate.isBefore(DateTime.now());
+                    final accent = bill.isPaid
+                        ? const Color(0xFF16A34A)
+                        : (isOverdue ? const Color(0xFFE11D48) : const Color(0xFFF97316));
+
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1A1F24) : Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: accent.withValues(alpha: 0.28)),
+                      ),
+                      child: Row(
+                        children: [
+                          CircleAvatar(
+                            backgroundColor: accent.withValues(alpha: 0.14),
+                            child: Icon(
+                              bill.isRecurring ? Icons.autorenew_rounded : Icons.event_note_rounded,
+                              color: accent,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  bill.title,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 15,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Due ${bill.dueDate.day}/${bill.dueDate.month}/${bill.dueDate.year} • ₹${bill.amount.toStringAsFixed(0)}',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (!bill.isPaid)
+                            FilledButton.tonal(
+                              onPressed: () => _markBillAsPaid(bill),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: const Color(0xFF0D9488).withValues(alpha: 0.15),
+                                foregroundColor: const Color(0xFF0F766E),
+                              ),
+                              child: const Text('Pay & Log'),
+                            )
+                          else
+                            const Chip(
+                              label: Text('Paid', style: TextStyle(fontSize: 11)),
+                            ),
+                          IconButton(
+                            icon: const Icon(Icons.delete_outline, color: Colors.redAccent, size: 20),
+                            onPressed: () => _deleteBill(bill),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+              ],
+            ),
     );
   }
 }

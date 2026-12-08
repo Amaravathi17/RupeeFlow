@@ -22,11 +22,11 @@ dependencies:
   # Charts & Visualization
   fl_chart: ^0.70.0
 
-  # Receipt Scanner (Camera / Gallery OCR)
+  # Receipt Scanner & Profile Photo (Camera / Gallery OCR)
   image_picker: ^1.1.2
   google_mlkit_text_recognition: ^0.14.0
 
-  # Offline Preferences & PIN Lock Security
+  # Offline Preferences, Profile Image & PIN Lock Security
   shared_preferences: ^2.3.5
 
   # Bill Reminders & Exact Alarm Notifications (Pinned for stable SDK 35 compatibility)
