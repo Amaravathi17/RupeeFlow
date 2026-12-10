@@ -362,6 +362,8 @@ IconData getCategoryIcon(String category) {
       return Icons.shopping_bag_rounded;
     case 'Bills':
       return Icons.receipt_long_rounded;
+    case 'Savings':
+      return Icons.savings_rounded;
     default:
       return Icons.category_rounded;
   }
@@ -733,22 +735,52 @@ class _HomePageState extends State<HomePage> {
     }).toList();
   }
 
+  // 1. Selected month regular expenses (excluding 'Savings' transfers)
   double get total {
-    return monthlyExpenses.fold(0.0, (prev, expense) => prev + expense.amount);
+    return monthlyExpenses
+        .where((e) => e.category != 'Savings')
+        .fold(0.0, (prev, expense) => prev + expense.amount);
   }
 
+  // 2. Selected month income
   double get totalIncome {
     return monthlyIncomes.fold(0.0, (prev, income) => prev + income.amount);
   }
 
+  // 3. Selected month savings deposits (logged as 'Savings' in monthlyExpenses)
   double get totalSavings {
+    return monthlyExpenses
+        .where((e) => e.category == 'Savings')
+        .fold(0.0, (prev, expense) => prev + expense.amount);
+  }
+
+  // 4. All-time cumulative savings across all goals (visible in Savings Goals header)
+  double get allTimeSavings {
     return savingsGoals.fold(
       0.0,
       (prev, goal) => prev + goal.savedAmount,
     );
   }
 
-  double get balance => totalIncome - total - totalSavings;
+  // 5. Carry-forward balance from all previous months
+  double get carryForwardBalance {
+    final startOfSelectedMonth =
+        DateTime(_selectedDate.year, _selectedDate.month, 1);
+
+    final pastIncome = incomes
+        .where((i) => i.date.isBefore(startOfSelectedMonth))
+        .fold(0.0, (prev, i) => prev + i.amount);
+
+    final pastOutflow = expenses
+        .where((e) => e.date.isBefore(startOfSelectedMonth))
+        .fold(0.0, (prev, e) => prev + e.amount);
+
+    return pastIncome - pastOutflow;
+  }
+
+  // 6. Final Available Balance = Last Month Carry-Forward + This Month Income - This Month Expenses - This Month Saved
+  double get balance =>
+      carryForwardBalance + totalIncome - total - totalSavings;
 
   Future<void> refreshDashboard() async {
     if (!mounted) return;
@@ -1314,7 +1346,7 @@ class _HomePageState extends State<HomePage> {
     final shouldDelete = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Delete Expense?'),
+        title: const Text('Delete Transaction?'),
         content: Text('Are you sure you want to delete "${expense.title}"?'),
         actions: [
           TextButton(
@@ -1332,10 +1364,23 @@ class _HomePageState extends State<HomePage> {
     if (shouldDelete == true) {
       try {
         await expenseCollection.doc(expense.id).delete();
+
+        // If this was a Savings deposit entry, also roll back the matching goal's savedAmount
+        if (expense.category == 'Savings' && expense.title.startsWith('Saved: ')) {
+          final goalName = expense.title.replaceFirst('Saved: ', '').trim();
+          final idx = savingsGoals.indexWhere((g) => g.title == goalName);
+          if (idx != -1) {
+            final goal = savingsGoals[idx];
+            final updatedSaved = (goal.savedAmount - expense.amount).clamp(0.0, double.infinity);
+            await savingsGoalCollection.doc(goal.id).update({'savedAmount': updatedSaved});
+            goal.savedAmount = updatedSaved;
+          }
+        }
+
         if (!mounted) return;
         setState(() => expenses.remove(expense));
       } catch (error) {
-        showMessage('Could not delete expense: $error');
+        showMessage('Could not delete transaction: $error');
       }
     }
   }
@@ -1441,11 +1486,22 @@ class _HomePageState extends State<HomePage> {
       context: context,
       builder: (dialogContext) {
         return AlertDialog(
-          title: Text('Add Money - ${goal.title}'),
-          content: TextField(
-            controller: amountController,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(labelText: 'Enter Amount (₹)'),
+          title: Text('Deposit to ${goal.title}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Will be listed under ${_getMonthYearString(_selectedDate)} transactions',
+                style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: amountController,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'Enter Amount (₹)'),
+              ),
+            ],
           ),
           actions: [
             TextButton(
@@ -1485,7 +1541,7 @@ class _HomePageState extends State<HomePage> {
 
                 Navigator.pop(dialogContext, value);
               },
-              child: const Text('Add'),
+              child: const Text('Deposit'),
             ),
           ],
         );
@@ -1510,18 +1566,36 @@ class _HomePageState extends State<HomePage> {
         }
 
         final newSavedAmount = goal.savedAmount + amount;
+        final depositDate = _getEntryDateForSelectedMonth();
 
         await savingsGoalCollection.doc(goal.id).update({
           'savedAmount': newSavedAmount,
+        });
+
+        // Also record this deposit in the selected month's transactions as 'Savings'
+        final expDoc = await expenseCollection.add({
+          'title': 'Saved: ${goal.title}',
+          'category': 'Savings',
+          'amount': amount,
+          'createdAt': Timestamp.fromDate(depositDate),
         });
 
         if (!mounted) return;
 
         setState(() {
           goal.savedAmount = newSavedAmount;
+          expenses.add(
+            Expense(
+              id: expDoc.id,
+              title: 'Saved: ${goal.title}',
+              category: 'Savings',
+              amount: amount,
+              date: depositDate,
+            ),
+          );
         });
 
-        showMessage('Money added successfully!');
+        showMessage('Saved ₹${amount.toStringAsFixed(0)} to ${goal.title}!');
       } catch (error) {
         if (!mounted) return;
         showMessage('Could not add money: $error');
@@ -1642,14 +1716,22 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _openAllTransactions() {
+    final allColors = <String, Color>{
+      ...colors,
+      'Savings': const Color(0xFF0284C7),
+    };
     Navigator.push(
       context,
       MaterialPageRoute(
         builder: (_) => AllTransactionsScreen(
           monthLabel: _getMonthYearString(_selectedDate),
           expenses: monthlyExpenses,
-          colors: colors,
+          colors: allColors,
           onEdit: (expense) async {
+            if (expense.category == 'Savings') {
+              showMessage('Savings deposits can be managed from Savings Goals');
+              return;
+            }
             await editExpense(expense);
           },
           onDelete: (expense) async {
@@ -1750,7 +1832,7 @@ class _HomePageState extends State<HomePage> {
           ),
         ),
 
-        // 1. Financial Wallet Card
+        // 1. Financial Wallet Card (with Last Month Carry-Forward Pill)
         Container(
           padding: const EdgeInsets.all(22),
           decoration: BoxDecoration(
@@ -1771,13 +1853,33 @@ class _HomePageState extends State<HomePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Total Balance',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Total Balance',
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      'Prev Bal: ${carryForwardBalance >= 0 ? '+' : ''}₹${carryForwardBalance.toStringAsFixed(0)}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 6),
               Text(
@@ -1816,7 +1918,7 @@ class _HomePageState extends State<HomePage> {
                     _buildBalanceSubItem(
                       icon: Icons.savings_outlined,
                       color: const Color(0xFF7DD3FC),
-                      title: 'Saved',
+                      title: 'Saved (Mo)',
                       amount: totalSavings,
                     ),
                   ],
@@ -1976,13 +2078,35 @@ class _HomePageState extends State<HomePage> {
 
         const SizedBox(height: 28),
 
-        // 4. Savings Goals
+        // 4. Savings Goals (with All-Time Total Saved pill)
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text(
-              'Savings Goals',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            Row(
+              children: [
+                const Text(
+                  'Savings Goals',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                if (allTimeSavings > 0) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0284C7).withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      'Total: ₹${allTimeSavings.toStringAsFixed(0)}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF0284C7),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
             GestureDetector(
               onTap: addSavingsGoal,
@@ -2025,7 +2149,7 @@ class _HomePageState extends State<HomePage> {
 
         const SizedBox(height: 28),
 
-        // 6. Recent Transactions
+        // 6. Recent Transactions (includes both Expenses & Monthly Savings Deposits)
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
@@ -2074,6 +2198,7 @@ class _HomePageState extends State<HomePage> {
 
     final Map<String, double> categoryTotals = {};
     for (var expense in currentMonthlyExpenses) {
+      if (expense.category == 'Savings') continue;
       categoryTotals[expense.category] =
           (categoryTotals[expense.category] ?? 0) + expense.amount;
     }
@@ -2096,7 +2221,7 @@ class _HomePageState extends State<HomePage> {
       ReportsScreen(
         totalIncome: totalIncome,
         totalExpense: total,
-        expenses: currentMonthlyExpenses,
+        expenses: currentMonthlyExpenses.where((e) => e.category != 'Savings').toList(),
       ),
       SettingsScreen(
         onThemeChanged: widget.onThemeChanged,
@@ -2614,7 +2739,11 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildModernExpenseTile(Expense expense, bool isDark) {
-    final categoryColor = colors[expense.category] ?? Colors.teal;
+    final isSavingEntry = expense.category == 'Savings';
+    final categoryColor = isSavingEntry
+        ? const Color(0xFF0284C7)
+        : (colors[expense.category] ?? Colors.teal);
+
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -2660,20 +2789,24 @@ class _HomePageState extends State<HomePage> {
             children: [
               Text(
                 '-₹${expense.amount.toStringAsFixed(2)}',
-                style: const TextStyle(
+                style: TextStyle(
                   fontWeight: FontWeight.bold,
                   fontSize: 14,
-                  color: Color(0xFFE11D48),
+                  color: isSavingEntry
+                      ? const Color(0xFF0284C7)
+                      : const Color(0xFFE11D48),
                 ),
               ),
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  GestureDetector(
-                    onTap: () => editExpense(expense),
-                    child: const Icon(Icons.edit_outlined, size: 16, color: Colors.blue),
-                  ),
-                  const SizedBox(width: 8),
+                  if (!isSavingEntry) ...[
+                    GestureDetector(
+                      onTap: () => editExpense(expense),
+                      child: const Icon(Icons.edit_outlined, size: 16, color: Colors.blue),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
                   GestureDetector(
                     onTap: () => deleteExpense(expense),
                     child: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
@@ -2800,6 +2933,7 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
                     itemCount: filtered.length,
                     itemBuilder: (context, index) {
                       final expense = filtered[index];
+                      final isSavingEntry = expense.category == 'Savings';
                       final categoryColor =
                           widget.colors[expense.category] ?? Colors.teal;
                       return Container(
@@ -2856,27 +2990,31 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
                               children: [
                                 Text(
                                   '-₹${expense.amount.toStringAsFixed(2)}',
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontWeight: FontWeight.bold,
                                     fontSize: 14,
-                                    color: Color(0xFFE11D48),
+                                    color: isSavingEntry
+                                        ? const Color(0xFF0284C7)
+                                        : const Color(0xFFE11D48),
                                   ),
                                 ),
                                 Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    GestureDetector(
-                                      onTap: () async {
-                                        await widget.onEdit(expense);
-                                        if (mounted) setState(() {});
-                                      },
-                                      child: const Icon(
-                                        Icons.edit_outlined,
-                                        size: 16,
-                                        color: Colors.blue,
+                                    if (!isSavingEntry) ...[
+                                      GestureDetector(
+                                        onTap: () async {
+                                          await widget.onEdit(expense);
+                                          if (mounted) setState(() {});
+                                        },
+                                        child: const Icon(
+                                          Icons.edit_outlined,
+                                          size: 16,
+                                          color: Colors.blue,
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(width: 8),
+                                      const SizedBox(width: 8),
+                                    ],
                                     GestureDetector(
                                       onTap: () async {
                                         await widget.onDelete(expense);

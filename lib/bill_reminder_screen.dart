@@ -1,6 +1,8 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'notification_service.dart';
 
 class BillItem {
   final String id;
@@ -18,6 +20,8 @@ class BillItem {
     required this.isRecurring,
     required this.isPaid,
   });
+
+  int get notificationId => id.hashCode & 0x7FFFFFFF;
 }
 
 class BillReminderScreen extends StatefulWidget {
@@ -56,6 +60,29 @@ class _BillReminderScreenState extends State<BillReminderScreen> {
     return DateTime.now();
   }
 
+  Future<void> _scheduleNotificationSafe(BillItem bill) async {
+    if (kIsWeb || bill.isPaid) return;
+    try {
+      await NotificationService.scheduleBillReminder(
+        id: bill.notificationId,
+        title: bill.title,
+        amount: bill.amount,
+        dueDate: bill.dueDate,
+      );
+    } catch (e) {
+      debugPrint('Notification schedule skipped: $e');
+    }
+  }
+
+  Future<void> _cancelNotificationSafe(int id) async {
+    if (kIsWeb) return;
+    try {
+      await NotificationService.cancelReminder(id);
+    } catch (e) {
+      debugPrint('Notification cancel skipped: $e');
+    }
+  }
+
   Future<void> _loadBills() async {
     try {
       final snap = await _billsRef.get();
@@ -71,6 +98,12 @@ class _BillReminderScreenState extends State<BillReminderScreen> {
         );
       }).toList()
         ..sort((a, b) => a.dueDate.compareTo(b.dueDate));
+
+      for (final bill in loaded) {
+        if (!bill.isPaid) {
+          await _scheduleNotificationSafe(bill);
+        }
+      }
 
       if (!mounted) return;
       setState(() {
@@ -149,7 +182,7 @@ class _BillReminderScreenState extends State<BillReminderScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Monthly Recurring Bill'),
-                    subtitle: const Text('Auto-rolls to next month when paid'),
+                    subtitle: const Text('Auto-rolls & reschedules reminder when paid'),
                     value: isRecurring,
                     activeThumbColor: const Color(0xFF0D9488),
                     onChanged: (v) => setDialogState(() => isRecurring = v),
@@ -181,16 +214,29 @@ class _BillReminderScreenState extends State<BillReminderScreen> {
     );
 
     if (saved == true) {
+      final title = titleCtrl.text.trim();
+      final amount = double.parse(amountCtrl.text.trim());
       try {
-        await _billsRef.add({
-          'title': titleCtrl.text.trim(),
-          'amount': double.parse(amountCtrl.text.trim()),
+        final doc = await _billsRef.add({
+          'title': title,
+          'amount': amount,
           'dueDate': Timestamp.fromDate(pickedDate),
           'isRecurring': isRecurring,
           'isPaid': false,
         });
+
+        final newBill = BillItem(
+          id: doc.id,
+          title: title,
+          amount: amount,
+          dueDate: pickedDate,
+          isRecurring: isRecurring,
+          isPaid: false,
+        );
+        await _scheduleNotificationSafe(newBill);
+
         await _loadBills();
-        _showMsg('Bill reminder added');
+        _showMsg('Bill reminder set for 9:00 AM on ${pickedDate.day}/${pickedDate.month}/${pickedDate.year}');
       } catch (e) {
         _showMsg('Failed to add bill: $e');
       }
@@ -218,11 +264,24 @@ class _BillReminderScreenState extends State<BillReminderScreen> {
           'dueDate': Timestamp.fromDate(nextDue),
           'isPaid': false,
         });
+
+        await _scheduleNotificationSafe(
+          BillItem(
+            id: bill.id,
+            title: bill.title,
+            amount: bill.amount,
+            dueDate: nextDue,
+            isRecurring: true,
+            isPaid: false,
+          ),
+        );
+
         _showMsg(
-          'Logged ₹${bill.amount.toStringAsFixed(0)} to Expenses & moved due date to${nextDue.day}/${nextDue.month}/${nextDue.year}',
+          'Logged ₹${bill.amount.toStringAsFixed(0)} & rescheduled reminder to ${nextDue.day}/${nextDue.month}/${nextDue.year}',
         );
       } else {
         await _billsRef.doc(bill.id).update({'isPaid': true});
+        await _cancelNotificationSafe(bill.notificationId);
         _showMsg('Logged ₹${bill.amount.toStringAsFixed(0)} to Expenses & marked Paid');
       }
 
@@ -235,8 +294,9 @@ class _BillReminderScreenState extends State<BillReminderScreen> {
   Future<void> _deleteBill(BillItem bill) async {
     try {
       await _billsRef.doc(bill.id).delete();
+      await _cancelNotificationSafe(bill.notificationId);
       await _loadBills();
-      _showMsg('Bill deleted');
+      _showMsg('Bill & reminder deleted');
     } catch (e) {
       _showMsg('Could not delete bill: $e');
     }
@@ -297,7 +357,7 @@ class _BillReminderScreenState extends State<BillReminderScreen> {
                           ),
                         ],
                       ),
-                      const Icon(Icons.receipt_long_rounded, color: Colors.white70, size: 38),
+                      const Icon(Icons.notifications_active_rounded, color: Colors.white70, size: 38),
                     ],
                   ),
                 ),
